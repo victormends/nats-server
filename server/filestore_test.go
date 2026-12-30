@@ -20300,3 +20300,83 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreRecoverLimitsOrderWithMaxMsgsPerSubject(t *testing.T) {
+	msgSize := fileStoreMsgSize("s.a", nil, []byte("x"))
+	cases := []struct {
+		name string
+		cfg  StreamConfig
+	}{
+		{
+			name: "MaxMsgs",
+			cfg: StreamConfig{
+				Name:       "TEST",
+				Subjects:   []string{"s.*"},
+				Storage:    FileStorage,
+				MaxMsgs:    5,
+				MaxMsgsPer: 1,
+			},
+		},
+		{
+			name: "MaxBytes",
+			cfg: StreamConfig{
+				Name:       "TEST",
+				Subjects:   []string{"s.*"},
+				Storage:    FileStorage,
+				MaxBytes:   int64(5 * msgSize),
+				MaxMsgsPer: 1,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				created := time.Now().UTC()
+				fs, err := newFileStoreWithCreated(fcfg, tc.cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+
+				for _, subj := range []string{"s.a", "s.b", "s.c", "s.d", "s.e", "s.e", "s.e", "s.e"} {
+					_, _, err := fs.StoreMsg(subj, nil, []byte("x"), 0)
+					require_NoError(t, err)
+				}
+
+				before := fs.State()
+				require_Equal(t, before.Msgs, uint64(5))
+				require_Equal(t, before.FirstSeq, uint64(1))
+				require_Equal(t, before.LastSeq, uint64(8))
+
+				// Simulate an unclean shutdown (SIGKILL) where index.db and block .idx files
+				// have not been flushed, forcing recovery from raw .blk files.
+				fs.Stop()
+				mdir := filepath.Join(fcfg.StoreDir, msgDir)
+				require_NoError(t, os.Remove(filepath.Join(mdir, streamStreamStateFile)))
+				idxFiles, err := filepath.Glob(filepath.Join(mdir, "*.idx"))
+				require_NoError(t, err)
+				for _, idx := range idxFiles {
+					require_NoError(t, os.Remove(idx))
+				}
+
+				fs, err = newFileStoreWithCreated(fcfg, tc.cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				after := fs.State()
+				require_Equal(t, after.Msgs, before.Msgs)
+				require_Equal(t, after.Bytes, before.Bytes)
+				require_Equal(t, after.FirstSeq, before.FirstSeq)
+				require_Equal(t, after.LastSeq, before.LastSeq)
+
+				var smv StoreMsg
+				for _, seq := range []uint64{1, 2, 3, 4, 8} {
+					_, err := fs.LoadMsg(seq, &smv)
+					require_NoError(t, err)
+				}
+				for _, seq := range []uint64{5, 6, 7} {
+					_, err := fs.LoadMsg(seq, &smv)
+					require_Error(t, err)
+				}
+			})
+		})
+	}
+}

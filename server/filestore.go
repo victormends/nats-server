@@ -604,6 +604,17 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 		fs.tombs = nil
 	}
 
+	// Enforce per-subject limits before stream-wide limits, matching normal
+	// ingest in storeRawMsg. When recovering from raw blocks without an
+	// up-to-date index, superseded per-subject messages may be resurrected;
+	// enforcing stream-wide limits first would evict older valid messages
+	// before per-subject duplicates are removed.
+	if fs.cfg.MaxMsgsPer > 0 {
+		if err = fs.enforceMsgPerSubjectLimit(false); err != nil {
+			return nil, err
+		}
+	}
+
 	// Limits checks and enforcement.
 	if err = fs.enforceMsgLimit(); err != nil {
 		return nil, err
@@ -618,13 +629,6 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 			return nil, err
 		}
 		fs.startAgeChk()
-	}
-
-	// If we have max msgs per subject make sure the is also enforced.
-	if fs.cfg.MaxMsgsPer > 0 {
-		if err = fs.enforceMsgPerSubjectLimit(false); err != nil {
-			return nil, err
-		}
 	}
 
 	// Grab first sequence for check below while we have lock.
